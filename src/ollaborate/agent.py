@@ -10,6 +10,7 @@ from ollama import AsyncClient
 from pydantic import BaseModel
 
 from .events import Event, EventHandler
+from .runtime import active_run
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -36,7 +37,14 @@ class Agent:
         on_event: EventHandler | None = None,
     ) -> str | T:
         client = client or AsyncClient()
-        emit = on_event or (lambda event: None)
+        run = active_run.get()
+
+        def emit(event: Event) -> None:
+            if run:
+                event = Event(event.kind, event.agent, event.data, event.timestamp, run.run_id)
+                run.emit(event)
+            if on_event:
+                on_event(event)
         emit(Event("agent_start", self.name, {"task": task, "model": self.model}))
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt()},
@@ -47,6 +55,8 @@ class Agent:
 
         try:
             for round_number in range(self.max_tool_rounds + 1):
+                if run:
+                    run.model_call()
                 response = await client.chat(
                     model=self.model,
                     messages=messages,
@@ -57,7 +67,7 @@ class Agent:
                 message = response.message
                 calls = message.tool_calls or []
                 if not calls:
-                    content = message.content
+                    content = message.content or ""
                     result: str | T = (
                         output_type.model_validate_json(content) if output_type else content
                     )
@@ -71,6 +81,8 @@ class Agent:
                     if function.name not in tool_map:
                         raise ValueError(f"Agent requested unknown tool: {function.name}")
                     arguments = dict(function.arguments or {})
+                    if run:
+                        await run.authorize(self.name, function.name, arguments)
                     emit(
                         Event(
                             "tool_call", self.name, {"tool": function.name, "arguments": arguments}

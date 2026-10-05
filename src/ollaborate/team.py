@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from ollama import AsyncClient
 
@@ -48,7 +49,7 @@ class Team:
 
     async def panel(self, task: str, *, synthesizer: Agent | None = None) -> RunResult:
         members = [agent for agent in self.agents if agent is not synthesizer]
-        answers = await asyncio.gather(
+        answers = await self._gather(
             *(agent.run(task, client=self.client, on_event=self.on_event) for agent in members)
         )
         contributions = {
@@ -74,7 +75,7 @@ class Team:
         contributions: dict[str, list[str]] = {agent.name: [] for agent in self.agents}
         transcript = ""
         for round_number in range(1, rounds + 1):
-            answers = await asyncio.gather(
+            answers = await self._gather(
                 *(
                     agent.run(
                         f"Debate round {round_number}. Address the task and critically "
@@ -125,9 +126,21 @@ class Team:
         return RunResult(str(answer), {router.name: [selected_name], selected.name: [str(answer)]})
 
     @staticmethod
+    async def _gather(*operations: Awaitable[Any]) -> list[Any]:
+        tasks = [asyncio.ensure_future(operation) for operation in operations]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    @staticmethod
     def _transcript(contributions: dict[str, list[str]]) -> str:
         return "\n\n".join(
             f"## {name}\n" + "\n\n".join(outputs)
             for name, outputs in contributions.items()
             if outputs
         )
+
